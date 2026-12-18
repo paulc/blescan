@@ -52,13 +52,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 use btleplug::api::{Central, Characteristic, Peripheral as _, ValueNotification, WriteType};
 use btleplug::platform::{Adapter, Peripheral};
 use futures::channel::oneshot;
-use futures::future::{select, Either, Shared};
+use futures::future::{Either, Shared, select};
 use futures::lock::Mutex;
 use futures::{FutureExt, Stream, StreamExt};
 use regex::Regex;
 use rquickjs::{
-    function::{Async, Opt},
     Array, Ctx, FromJs, Function, IntoJs, Object, Result as JsResult, TypedArray, Value,
+    function::{Async, Opt},
 };
 use uuid::Uuid;
 
@@ -436,10 +436,21 @@ fn build_notifications_iterable<'js>(
                 }
                 let step = match &mut *guard {
                     NotifyState::Running(s) => {
-                        // Wait for the next notification OR a cancel, whichever
-                        // comes first. Cancel never touches the state lock, so it
-                        // wakes a parked pull immediately.
-                        match select(cancel.clone(), s.next()).await {
+                        // Wait for the next notification, a cancel, or the
+                        // peripheral disconnecting, whichever comes first. Cancel
+                        // never touches the state lock, so it wakes a parked pull
+                        // immediately. The btleplug stream doesn't end on
+                        // disconnect (BlueZ), so poll is_connected() to detect it.
+                        let disconnected = Box::pin(async {
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                if !p.is_connected().await.unwrap_or(false) {
+                                    break;
+                                }
+                            }
+                        });
+                        let stop = select(cancel.clone(), disconnected);
+                        match select(stop, s.next()).await {
                             Either::Left(_) => Step::Cancelled,
                             Either::Right((Some(n), _)) => Step::Item(n),
                             Either::Right((None, _)) => Step::Done,
@@ -816,6 +827,23 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
         )?
     };
 
+    // isConnected() -> bool (current link state, without touching inner)
+    let is_connected = {
+        let p = peripheral.clone();
+        Function::new(
+            ctx.clone(),
+            Async(move || {
+                let p = p.clone();
+                async move {
+                    match p.is_connected().await {
+                        Ok(c) => JsOutcome::ok(c),
+                        Err(e) => JsOutcome::err(e.to_string()),
+                    }
+                }
+            }),
+        )?
+    };
+
     // notifications(as_array_buffer?) -> breakable async-iterable (returns sync)
     let notifications = {
         let (peripheral, decode, cancels) = (peripheral.clone(), notify_decode.clone(), notif_cancels.clone());
@@ -851,6 +879,7 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
     raw.set("unsubscribe", unsubscribe)?;
     raw.set("write", write)?;
     raw.set("updateRssi", update_rssi)?;
+    raw.set("isConnected", is_connected)?;
     raw.set("notifications", notifications)?;
 
     let factory: Function = ctx.eval(
@@ -900,6 +929,8 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
                         withoutResponse ?? false,
                     ).then(u),
                 updateRssi: m("updateRssi"),
+                isConnected: m2("isConnected"),
+                is_connected: m2("isConnected"),
                 // returns an async-iterable synchronously (like scan)
                 notifications: (...args) => raw.notifications(...args),
                 // callback-based notifications. Returns a handle: { stop() }.
