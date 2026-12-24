@@ -112,7 +112,12 @@ impl DeviceInfo {
                 Err(_elapsed) => {
                     // Dropping the connect future does NOT stop CoreBluetooth from
                     // retrying; cancel it explicitly or it wedges the central.
-                    let _ = peripheral.disconnect().await;
+                    // This may never be answered either, so limit the wait.
+                    let _ = timeout(
+                        Duration::from_secs(DISCONNECT_TIMEOUT.load(Ordering::Relaxed)),
+                        peripheral.disconnect(),
+                    )
+                    .await;
                     anyhow::bail!("Connect timeout for {}", peripheral.id());
                 }
             }

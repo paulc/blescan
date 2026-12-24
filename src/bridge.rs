@@ -46,8 +46,11 @@
 //! Adjust the `use crate::...` paths below to match your module layout.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Display;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use btleplug::api::{Central, Characteristic, Peripheral as _, ValueNotification, WriteType};
 use btleplug::platform::{Adapter, Peripheral};
@@ -66,13 +69,15 @@ use crate::characteristic_data::CharFormat; // <-- adjust
 use crate::scanner::DeviceScanner; // <-- adjust (module holding DeviceScanner)
 use crate::types::DeviceInfo; // <-- adjust
 use crate::util::{make_regex_filter, make_uuid_filter, parse_uuid}; // <-- adjust
+use crate::{ENUMERATE_TIMEOUT, WRITE_TIMEOUT};
 
 /// Decode formats registered by `subscribe`, consulted when notifications arrive.
 type NotifyDecode = Arc<StdMutex<HashMap<Uuid, CharFormat>>>;
 
-/// One-shot cancel for a notifications iterator. Either the iterator's own
-/// `return()`/`close()` or a device-level `unsubscribe` can fire it; whoever
-/// fires first takes the sender. `next()` selects on the (shared) receiver.
+/// One-shot cancel for a scanner or notifications iterator. The iterator's own
+/// `return()`/`close()` or (notifications only) a device-level `unsubscribe` can
+/// fire it; whoever fires first takes the sender. `next()` selects on the
+/// (shared) receiver.
 type CancelHandle = Arc<StdMutex<Option<oneshot::Sender<()>>>>;
 /// Registry of cancel handles for every live notifications iterator on a device.
 type CancelRegistry = Arc<StdMutex<Vec<CancelHandle>>>;
@@ -168,13 +173,30 @@ fn parse_specs(items: &[String]) -> Result<Vec<(Uuid, Option<CharFormat>)>, Stri
     items.iter().map(|s| parse_spec(s)).collect()
 }
 
+/// Run a GATT operation with a time limit. CoreBluetooth requests for a
+/// peripheral which has disconnected may never be answered, and a stuck operation
+/// would also hold the device lock and block every later call.
+async fn with_timeout<T, E: Display>(
+    what: &str,
+    limit: &AtomicU64,
+    op: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    let secs = limit.load(Ordering::Relaxed);
+    match tokio::time::timeout(Duration::from_secs(secs), op).await {
+        Ok(r) => r.map_err(|e| format!("{what} failed: {e}")),
+        Err(_) => Err(format!("{what} timeout ({secs}s)")),
+    }
+}
+
 /// Discover services if needed, then return the peripheral's characteristics.
+/// Fails straight away if the peripheral isn't connected.
 async fn ensure_characteristics(p: &Peripheral) -> Result<BTreeSet<Characteristic>, String> {
+    if !p.is_connected().await.map_err(|e| e.to_string())? {
+        return Err("not connected".to_string());
+    }
     let mut available = p.characteristics();
     if available.is_empty() {
-        p.discover_services()
-            .await
-            .map_err(|e| format!("discover failed: {e}"))?;
+        with_timeout("discover", &ENUMERATE_TIMEOUT, p.discover_services()).await?;
         available = p.characteristics();
     }
     Ok(available)
@@ -320,6 +342,9 @@ fn build_scan_iterable<'js>(
         devices,
         filter_seen,
     }));
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let cancel: CancelHandle = Arc::new(StdMutex::new(Some(cancel_tx)));
+    let cancel_rx = cancel_rx.shared();
 
     let n_central = central.clone();
     let n_state = state.clone();
@@ -328,6 +353,7 @@ fn build_scan_iterable<'js>(
         Async(move || {
             let central = n_central.clone();
             let state = n_state.clone();
+            let cancel = cancel_rx.clone();
             async move {
                 let mut guard = state.lock().await;
                 if matches!(&*guard, ScanState::Idle { .. }) {
@@ -346,10 +372,15 @@ fn build_scan_iterable<'js>(
                     }
                 }
                 match &mut *guard {
-                    ScanState::Running(s) => match s.next_match().await {
-                        Ok(Some((peripheral, info))) => JsOutcome::ok(ScannedDevice { peripheral, info }),
-                        Ok(None) => JsOutcome::empty(),
-                        Err(e) => JsOutcome::err(e.to_string()),
+                    // Cancel never touches the state lock, so close() can wake a
+                    // parked pull. State stays Running: close() stops the scan.
+                    ScanState::Running(s) => match select(cancel, Box::pin(s.next_match())).await {
+                        Either::Left(_) => JsOutcome::empty(),
+                        Either::Right((Ok(Some((peripheral, info))), _)) => {
+                            JsOutcome::ok(ScannedDevice { peripheral, info })
+                        }
+                        Either::Right((Ok(None), _)) => JsOutcome::empty(),
+                        Either::Right((Err(e), _)) => JsOutcome::err(e.to_string()),
                     },
                     _ => JsOutcome::empty(),
                 }
@@ -364,7 +395,9 @@ fn build_scan_iterable<'js>(
         Async(move || {
             let central = r_central.clone();
             let state = r_state.clone();
+            let cancel = cancel.clone();
             async move {
+                fire_cancel(&cancel); // wake a parked pull promptly
                 let prev = std::mem::replace(&mut *state.lock().await, ScanState::Closed);
                 if let ScanState::Running(_) = prev {
                     if let Err(e) = central.stop_scan().await {
@@ -658,9 +691,9 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
                         let Some(ch) = available.iter().find(|c| c.uuid == uuid) else {
                             return JsOutcome::err(format!("characteristic {uuid} not found (enumerate first?)"));
                         };
-                        let bytes = match p.read(ch).await {
+                        let bytes = match with_timeout(&format!("read {uuid}"), &WRITE_TIMEOUT, p.read(ch)).await {
                             Ok(b) => b,
-                            Err(e) => return JsOutcome::err(format!("read {uuid} failed: {e}")),
+                            Err(e) => return JsOutcome::err(e),
                         };
                         let val = match fmt {
                             Some(f) => match f.decode(&bytes) {
@@ -704,8 +737,10 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
                         let Some(ch) = available.iter().find(|c| c.uuid == uuid) else {
                             return JsOutcome::err(format!("characteristic {uuid} not found (enumerate first?)"));
                         };
-                        if let Err(e) = p.subscribe(ch).await {
-                            return JsOutcome::err(format!("subscribe {uuid} failed: {e}"));
+                        if let Err(e) =
+                            with_timeout(&format!("subscribe {uuid}"), &WRITE_TIMEOUT, p.subscribe(ch)).await
+                        {
+                            return JsOutcome::err(e);
                         }
                         if let Some(f) = fmt {
                             decode.lock().unwrap().insert(uuid, f);
@@ -750,8 +785,10 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
                         let Some(ch) = available.iter().find(|c| c.uuid == uuid) else {
                             return JsOutcome::err(format!("characteristic {uuid} not found (enumerate first?)"));
                         };
-                        if let Err(e) = p.unsubscribe(ch).await {
-                            return JsOutcome::err(format!("unsubscribe {uuid} failed: {e}"));
+                        if let Err(e) =
+                            with_timeout(&format!("unsubscribe {uuid}"), &WRITE_TIMEOUT, p.unsubscribe(ch)).await
+                        {
+                            return JsOutcome::err(e);
                         }
                         decode.lock().unwrap().remove(&uuid);
                         unsubscribed.push(uuid.to_string());
@@ -804,9 +841,15 @@ fn device_into_js<'js>(ctx: &Ctx<'js>, peripheral: Peripheral, info: DeviceInfo)
                     let Some(ch) = available.iter().find(|c| c.uuid == uuid) else {
                         return JsOutcome::err(format!("characteristic {uuid} not found (enumerate first?)"));
                     };
-                    match p.write(ch, &bytes, write_type).await {
+                    match with_timeout(
+                        &format!("write {uuid}"),
+                        &WRITE_TIMEOUT,
+                        p.write(ch, &bytes, write_type),
+                    )
+                    .await
+                    {
                         Ok(()) => JsOutcome::empty(),
-                        Err(e) => JsOutcome::err(format!("write {uuid} failed: {e}")),
+                        Err(e) => JsOutcome::err(e),
                     }
                 }
             }),

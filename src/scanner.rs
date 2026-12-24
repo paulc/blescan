@@ -1,4 +1,4 @@
-use btleplug::api::{Central, CentralEvent, ScanFilter};
+use btleplug::api::{Central, CentralEvent, CentralState, ScanFilter};
 use btleplug::platform::{Adapter, Peripheral, PeripheralId};
 use futures::Stream;
 use futures::stream::StreamExt;
@@ -18,6 +18,7 @@ pub struct DeviceScanner {
     name_filter: Vec<Regex>,
     device_filter: Vec<String>,
     filter_seen: bool,
+    adapter_on: bool,
 }
 
 impl DeviceScanner {
@@ -29,6 +30,7 @@ impl DeviceScanner {
         device_filter: Vec<String>,
         filter_seen: bool,
     ) -> anyhow::Result<Self> {
+        let adapter_on = matches!(central.adapter_state().await, Ok(CentralState::PoweredOn));
         // ScanFilter only checks for services in the Advertisement payload
         // rather then the full list of GATT services (which need connection)
         central.start_scan(ScanFilter::default()).await?;
@@ -42,12 +44,24 @@ impl DeviceScanner {
             name_filter,
             device_filter,
             filter_seen,
+            adapter_on,
         })
     }
 
     /// Pull the next event and returns it if it passes all device filters
     pub async fn next_match(&mut self) -> anyhow::Result<Option<(Peripheral, DeviceInfo)>> {
         while let Some(event) = self.events.next().await {
+            // The OS drops the scan when the adapter powers off (eg. host
+            // sleep), so restart it when the adapter comes back. Only act on an
+            // off -> on change as starting a scan can itself cause a StateUpdate.
+            if let CentralEvent::StateUpdate(ref state) = event {
+                let on = matches!(state, CentralState::PoweredOn);
+                if on && !self.adapter_on {
+                    self.central.start_scan(ScanFilter::default()).await?;
+                }
+                self.adapter_on = on;
+                continue;
+            }
             if let CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) = event {
                 if self.seen.contains(&id) {
                     continue;
